@@ -1,9 +1,13 @@
 package com.batterytracker.ui
 
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -12,6 +16,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.batterytracker.R
+import com.batterytracker.alarm.AlarmManagerHelper
 import com.batterytracker.data.DataImporter
 import com.batterytracker.data.db.AppDatabase
 import com.batterytracker.data.repository.BatteryRepository
@@ -29,6 +34,7 @@ import java.util.*
  *  • Displays past and ongoing sessions in Month -> Day -> Session folder structure
  *  • Auto-seeds initial history from assets/initial_records.csv
  *  • Allows manual Import and Export of CSV records
+ *  • Allows setting a custom Charge Target Alarm (with sound & vibration)
  */
 class MainActivity : AppCompatActivity() {
 
@@ -40,6 +46,21 @@ class MainActivity : AppCompatActivity() {
     // File picker for importing battery records CSV
     private val importFilePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         uri?.let { importFromUri(it) }
+    }
+
+    // Broadcast receiver to update active ringing banner in real time
+    private val alarmReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                AlarmManagerHelper.ACTION_ALARM_TRIGGERED -> {
+                    val pct = intent.getIntExtra(AlarmManagerHelper.EXTRA_PERCENT, 0)
+                    showActiveAlarmBanner(pct)
+                }
+                AlarmManagerHelper.ACTION_ALARM_DISMISSED -> {
+                    hideActiveAlarmBanner()
+                }
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -68,6 +89,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Setup Charge Target Alarm controls
+        setupAlarmControls()
+
         // Start the background monitor service
         val serviceIntent = Intent(this, BatteryMonitorService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -85,13 +109,98 @@ class MainActivity : AppCompatActivity() {
         viewModel.sessions.observe(this) { sessions ->
             adapter.setSessions(sessions)
             binding.tvEmpty.visibility =
-                if (sessions.isEmpty()) android.view.View.VISIBLE else android.view.View.GONE
+                if (sessions.isEmpty()) View.VISIBLE else View.GONE
         }
 
         // Automatically integrate user's previous history records if DB is fresh
         lifecycleScope.launch {
             DataImporter.autoSeedFromAssets(this@MainActivity, repository)
         }
+
+        // Register alarm state receiver
+        val filter = IntentFilter().apply {
+            addAction(AlarmManagerHelper.ACTION_ALARM_TRIGGERED)
+            addAction(AlarmManagerHelper.ACTION_ALARM_DISMISSED)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(alarmReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(alarmReceiver, filter)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (BatteryMonitorService.isAlarmCurrentlyRinging) {
+            showActiveAlarmBanner()
+        } else {
+            hideActiveAlarmBanner()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try {
+            unregisterReceiver(alarmReceiver)
+        } catch (e: Exception) {
+            // Ignored
+        }
+    }
+
+    private fun setupAlarmControls() {
+        val isEnabled = AlarmManagerHelper.isAlarmEnabled(this)
+        val target = AlarmManagerHelper.getTargetPercent(this)
+
+        binding.switchAlarm.isChecked = isEnabled
+        binding.layoutAlarmOptions.visibility = if (isEnabled) View.VISIBLE else View.GONE
+        binding.tvTargetPercentValue.text = "$target%"
+        binding.sliderTargetPercent.value = target.toFloat()
+
+        binding.switchAlarm.setOnCheckedChangeListener { _, isChecked ->
+            AlarmManagerHelper.setAlarmEnabled(this, isChecked)
+            binding.layoutAlarmOptions.visibility = if (isChecked) View.VISIBLE else View.GONE
+            val currentTarget = AlarmManagerHelper.getTargetPercent(this)
+            val msg = if (isChecked) "Alarm active: Will ring when charged to $currentTarget%" else "Charge alarm turned off"
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+
+        binding.sliderTargetPercent.addOnChangeListener { _, value, fromUser ->
+            val targetVal = value.toInt()
+            binding.tvTargetPercentValue.text = "$targetVal%"
+            if (fromUser) {
+                AlarmManagerHelper.setTargetPercent(this, targetVal)
+            }
+        }
+
+        binding.btnPreset80.setOnClickListener { setTarget(80) }
+        binding.btnPreset85.setOnClickListener { setTarget(85) }
+        binding.btnPreset90.setOnClickListener { setTarget(90) }
+        binding.btnPreset100.setOnClickListener { setTarget(100) }
+
+        binding.btnStopAlarm.setOnClickListener {
+            val stopIntent = Intent(this, BatteryMonitorService::class.java).apply {
+                action = AlarmManagerHelper.ACTION_STOP_ALARM
+            }
+            startService(stopIntent)
+            hideActiveAlarmBanner()
+        }
+    }
+
+    private fun setTarget(pct: Int) {
+        binding.sliderTargetPercent.value = pct.toFloat()
+        binding.tvTargetPercentValue.text = "$pct%"
+        AlarmManagerHelper.setTargetPercent(this, pct)
+        Toast.makeText(this, "Target set to $pct%", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showActiveAlarmBanner(percent: Int = 0) {
+        val title = if (percent > 0) "🚨 Battery Target Reached: $percent%!" else "🚨 Battery Target Reached!"
+        binding.tvAlarmActiveTitle.text = title
+        binding.cardAlarmActive.visibility = View.VISIBLE
+    }
+
+    private fun hideActiveAlarmBanner() {
+        binding.cardAlarmActive.visibility = View.GONE
     }
 
     /** Imports records from a selected CSV file. */

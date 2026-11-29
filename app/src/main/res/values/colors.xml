@@ -19,6 +19,13 @@
     <!-- Active Usage (screen-on segment while charging): vibrant emerald green -->
     <color name="usage_charging_color">#10B981</color>
 
+    <!-- Alarm / Alert colors -->
+    <color name="alarm_color">#EF4444</color>
+    <color name="alarm_bg">#FEF2F2</color>
+    <color name="alarm_active">#DC2626</color>
+    <color name="outline">#E5E7EB</color>
+    <color name="card_subtle">#F8FAFC</color>
+
     <!-- Required by Android theme system -->
     <color name="purple_200">#FFBB86FC</color>
     <color name="purple_500">#FF6200EE</color>

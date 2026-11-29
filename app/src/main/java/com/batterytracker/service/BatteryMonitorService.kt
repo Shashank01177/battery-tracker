@@ -6,9 +6,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.RingtoneManager
 import android.os.*
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import com.batterytracker.alarm.AlarmManagerHelper
 import com.batterytracker.data.db.AppDatabase
 import com.batterytracker.data.db.BatterySession
 import com.batterytracker.data.repository.BatteryRepository
@@ -17,17 +21,24 @@ import kotlinx.coroutines.*
 
 /**
  * Foreground service that listens to Android battery, power connection, and screen events.
- * Records charging, discharging, and active-usage sessions with zero missed events.
+ * Records charging, discharging, and active-usage sessions with zero missed events,
+ * and sounds an alarm when the desired charge percentage is reached.
  */
 class BatteryMonitorService : Service() {
 
     companion object {
         const val CHANNEL_ID = "battery_monitor_channel"
+        const val ALARM_CHANNEL_ID = "battery_charge_alarm_channel"
         const val NOTIFICATION_ID = 1
+        const val ALARM_NOTIFICATION_ID = 999
         const val SESSION_CHARGING = "CHARGING"
         const val SESSION_DISCHARGING = "DISCHARGING"
         const val SESSION_USAGE = "USAGE"
         const val SESSION_USAGE_CHARGING = "USAGE_CHARGING"
+
+        @Volatile
+        var isAlarmCurrentlyRinging = false
+            private set
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -43,6 +54,11 @@ class BatteryMonitorService : Service() {
 
     // Latest known battery % (updated on every ACTION_BATTERY_CHANGED)
     private var currentPercent: Int = 0
+
+    // Alarm state
+    private var alarmFiredForThisPlug = false
+    private var mediaPlayer: MediaPlayer? = null
+    private var vibrator: Vibrator? = null
 
     // ──────────────────────────────────────────────────
     // Receiver 1: battery status changes (charge level, plug state)
@@ -72,6 +88,16 @@ class BatteryMonitorService : Service() {
 
         if (nowCharging && percent >= 100) {
             checkReached100()
+        }
+
+        // Check if charge target alarm should fire
+        if (nowCharging) {
+            val alarmEnabled = AlarmManagerHelper.isAlarmEnabled(this)
+            val targetPercent = AlarmManagerHelper.getTargetPercent(this)
+            if (alarmEnabled && percent >= targetPercent && !alarmFiredForThisPlug) {
+                alarmFiredForThisPlug = true
+                startAlarm(percent)
+            }
         }
 
         isCharging = nowCharging
@@ -137,6 +163,11 @@ class BatteryMonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == AlarmManagerHelper.ACTION_STOP_ALARM) {
+            stopAlarm()
+            return START_STICKY
+        }
+
         // Handle immediate power connected/disconnected triggers from PowerConnectionReceiver
         when (intent?.action) {
             Intent.ACTION_POWER_CONNECTED -> {
@@ -165,12 +196,137 @@ class BatteryMonitorService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopAlarm()
         try { unregisterReceiver(batteryReceiver) } catch (e: Exception) {}
         try { unregisterReceiver(screenReceiver) } catch (e: Exception) {}
         scope.cancel()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    // ──────────────────────────────────────────────────
+    // Alarm playback and control
+    // ──────────────────────────────────────────────────
+
+    private fun startAlarm(percent: Int) {
+        if (isAlarmCurrentlyRinging) return
+        isAlarmCurrentlyRinging = true
+
+        // Play alarm sound
+        try {
+            var alertUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            if (alertUri == null) {
+                alertUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            }
+            mediaPlayer?.release()
+            mediaPlayer = MediaPlayer().apply {
+                setDataSource(applicationContext, alertUri)
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                isLooping = true
+                prepare()
+                start()
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+
+        // Start vibration
+        try {
+            vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            val pattern = longArrayOf(0, 600, 400, 600, 400)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 1))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator?.vibrate(pattern, 1)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+
+        showAlarmNotification(percent)
+
+        // Broadcast to UI that alarm is triggered
+        sendBroadcast(Intent(AlarmManagerHelper.ACTION_ALARM_TRIGGERED).apply {
+            setPackage(packageName)
+            putExtra(AlarmManagerHelper.EXTRA_PERCENT, percent)
+        })
+    }
+
+    private fun stopAlarm() {
+        if (!isAlarmCurrentlyRinging) return
+        isAlarmCurrentlyRinging = false
+
+        try {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+            mediaPlayer = null
+        } catch (e: Exception) {}
+
+        try {
+            vibrator?.cancel()
+            vibrator = null
+        } catch (e: Exception) {}
+
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.cancel(ALARM_NOTIFICATION_ID)
+
+        // Broadcast to UI that alarm was dismissed
+        sendBroadcast(Intent(AlarmManagerHelper.ACTION_ALARM_DISMISSED).apply {
+            setPackage(packageName)
+        })
+    }
+
+    private fun showAlarmNotification(percent: Int) {
+        val stopIntent = Intent(this, BatteryMonitorService::class.java).apply {
+            action = AlarmManagerHelper.ACTION_STOP_ALARM
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            101,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openAppPendingIntent = PendingIntent.getActivity(
+            this,
+            102,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = NotificationCompat.Builder(this, ALARM_CHANNEL_ID)
+            .setContentTitle("🚨 Battery Target Reached: $percent%!")
+            .setContentText("Desired charge level obtained. Unplug charger to preserve battery.")
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setAutoCancel(false)
+            .setOngoing(true)
+            .setContentIntent(openAppPendingIntent)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "STOP ALARM",
+                stopPendingIntent
+            )
+
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(ALARM_NOTIFICATION_ID, builder.build())
+    }
 
     // ──────────────────────────────────────────────────
     // Charging session management
@@ -182,6 +338,11 @@ class BatteryMonitorService : Service() {
         openUsageId = null
         openDischargingId?.let { closeSession(it, SESSION_DISCHARGING, percent) }
         openDischargingId = null
+
+        val targetPercent = AlarmManagerHelper.getTargetPercent(this)
+        if (percent < targetPercent) {
+            alarmFiredForThisPlug = false
+        }
 
         val now = System.currentTimeMillis()
         val reached100 = if (percent >= 100) now else null
@@ -201,8 +362,11 @@ class BatteryMonitorService : Service() {
         }
     }
 
-    /** Charger unplugged: close charging session and open a discharging session. */
+    /** Charger unplugged: close charging session, silence alarm, and open a discharging session. */
     private fun onChargingStopped(percent: Int) {
+        stopAlarm()
+        alarmFiredForThisPlug = false
+
         openUsageId?.let { closeSession(it, SESSION_USAGE_CHARGING, percent) }
         openUsageId = null
         openChargingId?.let { closeSession(it, SESSION_CHARGING, percent) }
@@ -371,12 +535,24 @@ class BatteryMonitorService : Service() {
     // ──────────────────────────────────────────────────
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Battery Monitor",
                 NotificationManager.IMPORTANCE_LOW
             ).apply { description = "Tracks charging & discharging sessions" }
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            nm.createNotificationChannel(channel)
+
+            val alarmChannel = NotificationChannel(
+                ALARM_CHANNEL_ID,
+                "Battery Charge Alarm",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Alerts with sound and vibration when target charge percentage is reached"
+                enableVibration(true)
+            }
+            nm.createNotificationChannel(alarmChannel)
         }
     }
 
