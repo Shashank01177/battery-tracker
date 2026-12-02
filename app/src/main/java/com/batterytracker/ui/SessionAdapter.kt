@@ -24,6 +24,7 @@ sealed class BatteryListItem {
         val monthKey: String,
         val monthTitle: String,
         val totalCharges: Int,
+        val totalChargeMs: Long,
         val totalUsageMs: Long,
         var isExpanded: Boolean
     ) : BatteryListItem()
@@ -33,6 +34,7 @@ sealed class BatteryListItem {
         val dayKey: String,
         val dayTitle: String,
         val chargeCount: Int,
+        val totalChargeMs: Long,
         val totalUsageMs: Long,
         var isExpanded: Boolean
     ) : BatteryListItem()
@@ -96,8 +98,12 @@ class SessionAdapter :
             val firstDate = Date(monthSessions.first().startTimeMs)
             val monthTitle = MONTH_TITLE_FMT.format(firstDate)
 
-            val totalMonthCharges = monthSessions.count {
+            val monthChargingSessions = monthSessions.filter {
                 it.sessionType == BatteryMonitorService.SESSION_CHARGING
+            }
+            val totalMonthCharges = monthChargingSessions.size
+            val totalMonthChargeMs = monthChargingSessions.sumOf {
+                it.durationMs ?: kotlin.math.max(0L, System.currentTimeMillis() - it.startTimeMs)
             }
             val totalMonthUsageMs = monthSessions.filter {
                 it.sessionType == BatteryMonitorService.SESSION_USAGE ||
@@ -110,6 +116,7 @@ class SessionAdapter :
                     monthKey = mKey,
                     monthTitle = monthTitle,
                     totalCharges = totalMonthCharges,
+                    totalChargeMs = totalMonthChargeMs,
                     totalUsageMs = totalMonthUsageMs,
                     isExpanded = isMonthExpanded
                 )
@@ -127,8 +134,12 @@ class SessionAdapter :
                     val dDate = Date(daySessions.first().startTimeMs)
                     val dayTitle = formatDayTitle(dDate)
 
-                    val dayCharges = daySessions.count {
+                    val dayChargingSessions = daySessions.filter {
                         it.sessionType == BatteryMonitorService.SESSION_CHARGING
+                    }
+                    val dayCharges = dayChargingSessions.size
+                    val dayChargeMs = dayChargingSessions.sumOf {
+                        it.durationMs ?: kotlin.math.max(0L, System.currentTimeMillis() - it.startTimeMs)
                     }
                     val dayUsageMs = daySessions.filter {
                         it.sessionType == BatteryMonitorService.SESSION_USAGE ||
@@ -142,6 +153,7 @@ class SessionAdapter :
                             dayKey = dKey,
                             dayTitle = dayTitle,
                             chargeCount = dayCharges,
+                            totalChargeMs = dayChargeMs,
                             totalUsageMs = dayUsageMs,
                             isExpanded = isDayExpanded
                         )
@@ -225,7 +237,7 @@ class SessionAdapter :
             b.tvChevron.text = if (item.isExpanded) "▲" else "▼"
 
             val chargeTimes = if (item.totalCharges == 1) "1 time" else "${item.totalCharges} times"
-            b.tvMonthStats.text = "⚡ Charged: $chargeTimes   •   📱 Used: ${formatDuration(item.totalUsageMs)}"
+            b.tvMonthStats.text = "⚡ Charged: $chargeTimes (${formatDuration(item.totalChargeMs)})   •   📱 Used: ${formatDuration(item.totalUsageMs)}"
 
             b.root.setOnClickListener {
                 if (collapsedMonths.contains(item.monthKey)) {
@@ -247,7 +259,7 @@ class SessionAdapter :
             b.tvChevron.text = if (item.isExpanded) "▲" else "▼"
 
             val chargeTimes = if (item.chargeCount == 1) "1 time" else "${item.chargeCount} times"
-            b.tvDayStats.text = "⚡ Charged: $chargeTimes   •   📱 Used: ${formatDuration(item.totalUsageMs)}"
+            b.tvDayStats.text = "⚡ Charged: $chargeTimes (${formatDuration(item.totalChargeMs)})   •   📱 Used: ${formatDuration(item.totalUsageMs)}"
 
             b.root.setOnClickListener {
                 if (collapsedDays.contains(item.dayKey)) {

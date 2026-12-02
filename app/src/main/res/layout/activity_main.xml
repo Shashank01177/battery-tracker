@@ -85,7 +85,7 @@
             android:layout_height="wrap_content"
             android:layout_marginHorizontal="12dp"
             android:layout_marginTop="8dp"
-            android:layout_marginBottom="6dp"
+            android:layout_marginBottom="4dp"
             app:cardBackgroundColor="@color/surface"
             app:cardCornerRadius="14dp"
             app:strokeColor="@color/outline"
@@ -95,12 +95,15 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:padding="14dp">
+                android:padding="12dp">
 
-                <!-- Header Row: Icon, Title, Switch -->
+                <!-- Header Row: Icon, Title, Switch (Tap to expand/collapse) -->
                 <LinearLayout
+                    android:id="@+id/layoutAlarmHeader"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:clickable="true"
+                    android:focusable="true"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
@@ -140,13 +143,14 @@
                         android:layout_height="wrap_content" />
                 </LinearLayout>
 
-                <!-- Options Body (Visible when Alarm is turned ON) -->
+                <!-- Options Body (Collapsible) -->
                 <LinearLayout
                     android:id="@+id/layoutAlarmOptions"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:orientation="vertical">
+                    android:orientation="vertical"
+                    android:visibility="gone">
 
                     <View
                         android:layout_width="match_parent"
@@ -164,7 +168,7 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="Alert Target Level:"
+                            android:text="Alert Target Level (1% – 100%):"
                             android:textColor="@color/on_surface"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -179,7 +183,7 @@
                             android:textStyle="bold" />
                     </LinearLayout>
 
-                    <!-- Slider for Target Percent -->
+                    <!-- Slider for Target Percent (Full 1% - 100% range) -->
                     <com.google.android.material.slider.Slider
                         android:id="@+id/sliderTargetPercent"
                         android:layout_width="match_parent"
@@ -187,7 +191,7 @@
                         android:layout_marginHorizontal="-6dp"
                         android:stepSize="1.0"
                         android:value="80.0"
-                        android:valueFrom="50.0"
+                        android:valueFrom="1.0"
                         android:valueTo="100.0" />
 
                     <!-- Quick Preset Buttons -->
@@ -252,7 +256,63 @@
                             android:textSize="12sp"
                             app:cornerRadius="8dp" />
                     </LinearLayout>
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnDoneAlarm"
+                        android:layout_width="match_parent"
+                        android:layout_height="38dp"
+                        android:layout_marginTop="8dp"
+                        android:backgroundTint="@color/charging_color"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="Set Alarm"
+                        android:textColor="@color/white"
+                        android:textSize="13sp"
+                        app:cornerRadius="8dp" />
                 </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Overall Total Charged Time Summary Card -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardTotalCharged"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginHorizontal="12dp"
+            android:layout_marginTop="2dp"
+            android:layout_marginBottom="4dp"
+            app:cardBackgroundColor="@color/card_subtle"
+            app:cardCornerRadius="12dp"
+            app:strokeColor="@color/outline"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="10dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="⚡ Total Charged Time:"
+                    android:textColor="@color/on_surface"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvTotalChargedSummary"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:gravity="end"
+                    android:text="0s (0 charges)"
+                    android:textColor="@color/charging_color"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

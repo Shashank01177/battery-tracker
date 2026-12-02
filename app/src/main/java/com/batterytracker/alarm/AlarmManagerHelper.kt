@@ -33,7 +33,7 @@ object AlarmManagerHelper {
     }
 
     fun setTargetPercent(context: Context, percent: Int) {
-        val clamped = percent.coerceIn(50, 100)
+        val clamped = percent.coerceIn(1, 100)
         getPrefs(context).edit().putInt(KEY_TARGET_PERCENT, clamped).apply()
     }
 }

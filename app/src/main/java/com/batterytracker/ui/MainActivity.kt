@@ -110,6 +110,16 @@ class MainActivity : AppCompatActivity() {
             adapter.setSessions(sessions)
             binding.tvEmpty.visibility =
                 if (sessions.isEmpty()) View.VISIBLE else View.GONE
+
+            // Calculate total time this device was charged across all recorded sessions
+            val chargingSessions = sessions.filter {
+                it.sessionType == BatteryMonitorService.SESSION_CHARGING
+            }
+            val totalChargedMs = chargingSessions.sumOf {
+                it.durationMs ?: kotlin.math.max(0L, System.currentTimeMillis() - it.startTimeMs)
+            }
+            val chargeLabel = if (chargingSessions.size == 1) "1 charge" else "${chargingSessions.size} charges"
+            binding.tvTotalChargedSummary.text = "${formatDuration(totalChargedMs)} ($chargeLabel)"
         }
 
         // Automatically integrate user's previous history records if DB is fresh
@@ -149,33 +159,54 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupAlarmControls() {
         val isEnabled = AlarmManagerHelper.isAlarmEnabled(this)
-        val target = AlarmManagerHelper.getTargetPercent(this)
+        val target = AlarmManagerHelper.getTargetPercent(this).coerceIn(1, 100)
 
         binding.switchAlarm.isChecked = isEnabled
-        binding.layoutAlarmOptions.visibility = if (isEnabled) View.VISIBLE else View.GONE
+        // Start collapsed so the card stays compact; user can tap header or toggle switch to edit
+        binding.layoutAlarmOptions.visibility = View.GONE
         binding.tvTargetPercentValue.text = "$target%"
         binding.sliderTargetPercent.value = target.toFloat()
+        updateAlarmSubtitle(isEnabled, target)
+
+        binding.layoutAlarmHeader.setOnClickListener {
+            val nowVisible = binding.layoutAlarmOptions.visibility == View.VISIBLE
+            binding.layoutAlarmOptions.visibility = if (nowVisible) View.GONE else View.VISIBLE
+        }
 
         binding.switchAlarm.setOnCheckedChangeListener { _, isChecked ->
             AlarmManagerHelper.setAlarmEnabled(this, isChecked)
             binding.layoutAlarmOptions.visibility = if (isChecked) View.VISIBLE else View.GONE
             val currentTarget = AlarmManagerHelper.getTargetPercent(this)
-            val msg = if (isChecked) "Alarm active: Will ring when charged to $currentTarget%" else "Charge alarm turned off"
+            updateAlarmSubtitle(isChecked, currentTarget)
+            val msg = if (isChecked) "Select target % and tap Set Alarm" else "Charge alarm turned off"
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
 
         binding.sliderTargetPercent.addOnChangeListener { _, value, fromUser ->
-            val targetVal = value.toInt()
+            val targetVal = value.toInt().coerceIn(1, 100)
             binding.tvTargetPercentValue.text = "$targetVal%"
             if (fromUser) {
                 AlarmManagerHelper.setTargetPercent(this, targetVal)
+                updateAlarmSubtitle(AlarmManagerHelper.isAlarmEnabled(this), targetVal)
             }
         }
 
-        binding.btnPreset80.setOnClickListener { setTarget(80) }
-        binding.btnPreset85.setOnClickListener { setTarget(85) }
-        binding.btnPreset90.setOnClickListener { setTarget(90) }
-        binding.btnPreset100.setOnClickListener { setTarget(100) }
+        binding.btnPreset80.setOnClickListener { setTargetAndCollapse(80) }
+        binding.btnPreset85.setOnClickListener { setTargetAndCollapse(85) }
+        binding.btnPreset90.setOnClickListener { setTargetAndCollapse(90) }
+        binding.btnPreset100.setOnClickListener { setTargetAndCollapse(100) }
+
+        binding.btnDoneAlarm.setOnClickListener {
+            val currentTarget = binding.sliderTargetPercent.value.toInt().coerceIn(1, 100)
+            AlarmManagerHelper.setTargetPercent(this, currentTarget)
+            if (!AlarmManagerHelper.isAlarmEnabled(this)) {
+                AlarmManagerHelper.setAlarmEnabled(this, true)
+                binding.switchAlarm.isChecked = true
+            }
+            binding.layoutAlarmOptions.visibility = View.GONE
+            updateAlarmSubtitle(true, currentTarget)
+            Toast.makeText(this, "Alarm set for $currentTarget%", Toast.LENGTH_SHORT).show()
+        }
 
         binding.btnStopAlarm.setOnClickListener {
             val stopIntent = Intent(this, BatteryMonitorService::class.java).apply {
@@ -186,11 +217,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setTarget(pct: Int) {
+    private fun updateAlarmSubtitle(isEnabled: Boolean, target: Int) {
+        binding.tvAlarmSubtitle.text = if (isEnabled) {
+            "Alarm set for $target% • Tap to edit"
+        } else {
+            "Ring alarm when charged to target % (1% – 100%)"
+        }
+    }
+
+    private fun setTargetAndCollapse(pct: Int) {
         binding.sliderTargetPercent.value = pct.toFloat()
         binding.tvTargetPercentValue.text = "$pct%"
         AlarmManagerHelper.setTargetPercent(this, pct)
-        Toast.makeText(this, "Target set to $pct%", Toast.LENGTH_SHORT).show()
+        if (!AlarmManagerHelper.isAlarmEnabled(this)) {
+            AlarmManagerHelper.setAlarmEnabled(this, true)
+            binding.switchAlarm.isChecked = true
+        }
+        binding.layoutAlarmOptions.visibility = View.GONE
+        updateAlarmSubtitle(true, pct)
+        Toast.makeText(this, "Alarm set for $pct%", Toast.LENGTH_SHORT).show()
     }
 
     private fun showActiveAlarmBanner(percent: Int = 0) {
