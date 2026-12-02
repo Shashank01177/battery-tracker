@@ -26,6 +26,10 @@ interface BatterySessionDao {
     @Query("SELECT * FROM battery_sessions WHERE sessionType = :type AND endTimeMs IS NULL ORDER BY startTimeMs DESC LIMIT 1")
     suspend fun getOpenSession(type: String): BatterySession?
 
+    /** Get all open/ongoing sessions of a given type (newest first) to clean up duplicates. */
+    @Query("SELECT * FROM battery_sessions WHERE sessionType = :type AND endTimeMs IS NULL ORDER BY startTimeMs DESC")
+    suspend fun getOpenSessionsByType(type: String): List<BatterySession>
+
     /** Delete sessions older than a given epoch timestamp to keep DB lean. */
     @Query("DELETE FROM battery_sessions WHERE startTimeMs < :cutoffMs")
     suspend fun deleteOlderThan(cutoffMs: Long)

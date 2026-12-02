@@ -18,11 +18,12 @@ import com.batterytracker.data.db.BatterySession
 import com.batterytracker.data.repository.BatteryRepository
 import com.batterytracker.ui.MainActivity
 import kotlinx.coroutines.*
+import java.util.concurrent.Executors
 
 /**
  * Foreground service that listens to Android battery, power connection, and screen events.
- * Records charging, discharging, and active-usage sessions with zero missed events,
- * and sounds an alarm when the desired charge percentage is reached.
+ * Uses a single-threaded sequential dispatcher so session recovery, updates, and transitions
+ * never race, and runs a periodic BatteryManager sync loop so overnight charging never stalls.
  */
 class BatteryMonitorService : Service() {
 
@@ -36,12 +37,16 @@ class BatteryMonitorService : Service() {
         const val SESSION_USAGE = "USAGE"
         const val SESSION_USAGE_CHARGING = "USAGE_CHARGING"
 
+        private const val SYNC_INTERVAL_MS = 60_000L
+
         @Volatile
         var isAlarmCurrentlyRinging = false
             private set
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Single-threaded executor ensures all DB reads/writes and state transitions execute strictly in order.
+    private val dbExecutor = Executors.newSingleThreadExecutor()
+    private val scope = CoroutineScope(SupervisorJob() + dbExecutor.asCoroutineDispatcher())
     private lateinit var repository: BatteryRepository
 
     // IDs of currently open sessions (null = none open)
@@ -52,7 +57,7 @@ class BatteryMonitorService : Service() {
     // Whether the charger is currently connected
     private var isCharging = false
 
-    // Latest known battery % (updated on every ACTION_BATTERY_CHANGED)
+    // Latest known battery % (updated on every battery event or periodic sync)
     private var currentPercent: Int = 0
 
     // Alarm state
@@ -65,43 +70,11 @@ class BatteryMonitorService : Service() {
     // ──────────────────────────────────────────────────
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            handleBatteryUpdate(intent)
-        }
-    }
-
-    private fun handleBatteryUpdate(intent: Intent) {
-        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
-        val percent = if (level >= 0) (level * 100 / scale) else currentPercent
-        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-
-        val nowCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                status == BatteryManager.BATTERY_STATUS_FULL
-
-        currentPercent = percent
-
-        when {
-            nowCharging && !isCharging -> onChargingStarted(percent)
-            !nowCharging && isCharging -> onChargingStopped(percent)
-            else -> updateOpenSessionsProgress(percent)
-        }
-
-        if (nowCharging && percent >= 100) {
-            checkReached100()
-        }
-
-        // Check if charge target alarm should fire
-        if (nowCharging) {
-            val alarmEnabled = AlarmManagerHelper.isAlarmEnabled(this)
-            val targetPercent = AlarmManagerHelper.getTargetPercent(this)
-            if (alarmEnabled && percent >= targetPercent && !alarmFiredForThisPlug) {
-                alarmFiredForThisPlug = true
-                startAlarm(percent)
+            val (percent, nowCharging) = extractBatteryState(intent)
+            scope.launch {
+                processBatteryState(percent, nowCharging)
             }
         }
-
-        isCharging = nowCharging
-        updateNotification(percent, nowCharging)
     }
 
     // ──────────────────────────────────────────────────
@@ -110,8 +83,8 @@ class BatteryMonitorService : Service() {
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_ON  -> onScreenOn()
-                Intent.ACTION_SCREEN_OFF -> onScreenOff()
+                Intent.ACTION_SCREEN_ON -> scope.launch { onScreenOn() }
+                Intent.ACTION_SCREEN_OFF -> scope.launch { onScreenOff() }
             }
         }
     }
@@ -140,10 +113,16 @@ class BatteryMonitorService : Service() {
             startForeground(NOTIFICATION_ID, buildNotification("Monitoring battery…"))
         }
 
-        // Register for battery updates and immediately read current state from sticky intent
-        val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        val stickyIntent = registerReceiver(batteryReceiver, filter)
-        stickyIntent?.let { handleBatteryUpdate(it) }
+        // Read initial sticky battery state & screen state synchronously before queuing recovery
+        val stickyIntent = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val (initialPercent, initialCharging) = if (stickyIntent != null) {
+            extractBatteryState(stickyIntent)
+        } else {
+            Pair(readFallbackBatteryPercent(), false)
+        }
+
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val isScreenOn = pm?.isInteractive == true
 
         // Register screen on/off receiver
         val screenFilter = IntentFilter().apply {
@@ -152,14 +131,13 @@ class BatteryMonitorService : Service() {
         }
         registerReceiver(screenReceiver, screenFilter)
 
-        // Check if screen is currently interactive on launch
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (pm?.isInteractive == true && openUsageId == null) {
-            onScreenOn()
+        // Queue recovery FIRST on the single-threaded scope so all subsequent updates wait for it
+        scope.launch {
+            initializeAndRecoverState(initialPercent, initialCharging, isScreenOn)
         }
 
-        // Re-link any sessions that were open before service restart
-        scope.launch { recoverOpenSessions() }
+        // Start periodic BatteryManager sync loop so overnight Doze/throttling never stalls % updates
+        startPeriodicSyncLoop()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -168,26 +146,19 @@ class BatteryMonitorService : Service() {
             return START_STICKY
         }
 
-        // Handle immediate power connected/disconnected triggers from PowerConnectionReceiver
         when (intent?.action) {
-            Intent.ACTION_POWER_CONNECTED -> {
-                val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-                val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-                val pct = if (level >= 0) (level * 100 / scale) else currentPercent
-                if (!isCharging) {
-                    onChargingStarted(pct)
-                    isCharging = true
-                }
-            }
-            Intent.ACTION_POWER_DISCONNECTED -> {
-                val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-                val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-                val pct = if (level >= 0) (level * 100 / scale) else currentPercent
-                if (isCharging) {
-                    onChargingStopped(pct)
-                    isCharging = false
+            Intent.ACTION_POWER_CONNECTED, Intent.ACTION_POWER_DISCONNECTED -> {
+                val action = intent.action
+                scope.launch {
+                    val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                    val (pct, stickyCharging) = if (sticky != null) {
+                        extractBatteryState(sticky)
+                    } else {
+                        Pair(readFallbackBatteryPercent(), action == Intent.ACTION_POWER_CONNECTED)
+                    }
+                    // Trust the explicit hardware broadcast if sticky hasn't flipped yet
+                    val nowCharging = if (action == Intent.ACTION_POWER_CONNECTED) true else stickyCharging
+                    processBatteryState(pct, nowCharging)
                 }
             }
         }
@@ -200,9 +171,187 @@ class BatteryMonitorService : Service() {
         try { unregisterReceiver(batteryReceiver) } catch (e: Exception) {}
         try { unregisterReceiver(screenReceiver) } catch (e: Exception) {}
         scope.cancel()
+        dbExecutor.shutdown()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    // ──────────────────────────────────────────────────
+    // Battery state extraction & sequential processing
+    // ──────────────────────────────────────────────────
+
+    private fun extractBatteryState(intent: Intent): Pair<Int, Boolean> {
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+        val percent = if (level >= 0 && scale > 0) (level * 100 / scale) else readFallbackBatteryPercent()
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+
+        // Checking plugged != 0 prevents false disconnects when OEMs pause charging at 90-100%
+        // and temporarily report BATTERY_STATUS_NOT_CHARGING while the cable is still connected.
+        val nowCharging = plugged != 0 ||
+                status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+
+        return Pair(percent, nowCharging)
+    }
+
+    private fun readFallbackBatteryPercent(): Int {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val cap = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        return if (cap in 0..100) cap else currentPercent
+    }
+
+    /**
+     * Runs once on service startup before any broadcast updates.
+     * Re-links existing open sessions instead of creating duplicates, and reconciles any
+     * session that finished while the service was killed by the OS.
+     */
+    private suspend fun initializeAndRecoverState(
+        percent: Int,
+        nowCharging: Boolean,
+        isScreenOn: Boolean
+    ) {
+        currentPercent = percent
+        isCharging = nowCharging
+        repository.pruneOld()
+
+        val now = System.currentTimeMillis()
+
+        if (nowCharging) {
+            // Close any stray discharging / battery-usage sessions
+            closeAllOpenOfType(SESSION_DISCHARGING, percent, now)
+            closeAllOpenOfType(SESSION_USAGE, percent, now)
+            openDischargingId = null
+
+            // Re-link existing open CHARGING session or start a fresh one
+            val openChargingList = repository.getOpenSessionsByType(SESSION_CHARGING)
+            if (openChargingList.isNotEmpty()) {
+                val primary = openChargingList.first()
+                openChargingId = primary.id
+                // Close any older duplicate open charging sessions
+                for (extra in openChargingList.drop(1)) {
+                    finalizeSession(extra, SESSION_CHARGING, percent, now)
+                }
+                updateChargingSessionFields(primary, percent, now)
+                repository.updateSession(primary)
+            } else {
+                openChargingId = startNewChargingSession(percent, now)
+            }
+
+            // Handle active usage while charging
+            val openUsageList = repository.getOpenSessionsByType(SESSION_USAGE_CHARGING)
+            if (isScreenOn) {
+                if (openUsageList.isNotEmpty()) {
+                    val primary = openUsageList.first()
+                    openUsageId = primary.id
+                    for (extra in openUsageList.drop(1)) {
+                        finalizeSession(extra, SESSION_USAGE_CHARGING, percent, now)
+                    }
+                    updateGenericSessionFields(primary, percent, now)
+                    repository.updateSession(primary)
+                } else {
+                    openUsageId = startNewUsageSession(SESSION_USAGE_CHARGING, percent, now)
+                }
+            } else {
+                closeAllOpenOfType(SESSION_USAGE_CHARGING, percent, now)
+                openUsageId = null
+            }
+
+            checkAndTriggerAlarm(percent)
+        } else {
+            // Close any stray charging / charging-usage sessions (e.g., unplugged while service was dead)
+            closeAllOpenOfType(SESSION_CHARGING, percent, now)
+            closeAllOpenOfType(SESSION_USAGE_CHARGING, percent, now)
+            openChargingId = null
+
+            // Re-link existing open DISCHARGING session or start a fresh one
+            val openDischargingList = repository.getOpenSessionsByType(SESSION_DISCHARGING)
+            if (openDischargingList.isNotEmpty()) {
+                val primary = openDischargingList.first()
+                openDischargingId = primary.id
+                for (extra in openDischargingList.drop(1)) {
+                    finalizeSession(extra, SESSION_DISCHARGING, percent, now)
+                }
+                updateGenericSessionFields(primary, percent, now)
+                repository.updateSession(primary)
+            } else {
+                openDischargingId = startNewDischargingSession(percent, now)
+            }
+
+            // Handle active usage while discharging
+            val openUsageList = repository.getOpenSessionsByType(SESSION_USAGE)
+            if (isScreenOn) {
+                if (openUsageList.isNotEmpty()) {
+                    val primary = openUsageList.first()
+                    openUsageId = primary.id
+                    for (extra in openUsageList.drop(1)) {
+                        finalizeSession(extra, SESSION_USAGE, percent, now)
+                    }
+                    updateGenericSessionFields(primary, percent, now)
+                    repository.updateSession(primary)
+                } else {
+                    openUsageId = startNewUsageSession(SESSION_USAGE, percent, now)
+                }
+            } else {
+                closeAllOpenOfType(SESSION_USAGE, percent, now)
+                openUsageId = null
+            }
+        }
+
+        updateNotification(percent, nowCharging)
+    }
+
+    private suspend fun processBatteryState(percent: Int, nowCharging: Boolean) {
+        currentPercent = percent
+
+        when {
+            nowCharging && !isCharging -> onChargingStarted(percent)
+            !nowCharging && isCharging -> onChargingStopped(percent)
+            else -> updateOpenSessionsProgress(percent)
+        }
+
+        if (nowCharging && percent >= 100) {
+            checkReached100()
+        }
+
+        if (nowCharging) {
+            checkAndTriggerAlarm(percent)
+        }
+
+        isCharging = nowCharging
+        updateNotification(percent, nowCharging)
+    }
+
+    private fun startPeriodicSyncLoop() {
+        scope.launch {
+            while (isActive) {
+                delay(SYNC_INTERVAL_MS)
+                try {
+                    val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                    if (sticky != null) {
+                        val (percent, nowCharging) = extractBatteryState(sticky)
+                        processBatteryState(percent, nowCharging)
+                    } else {
+                        val pct = readFallbackBatteryPercent()
+                        updateOpenSessionsProgress(pct)
+                        updateNotification(pct, isCharging)
+                    }
+                } catch (e: Exception) {
+                    // Ignore transient errors and continue loop
+                }
+            }
+        }
+    }
+
+    private fun checkAndTriggerAlarm(percent: Int) {
+        val alarmEnabled = AlarmManagerHelper.isAlarmEnabled(this)
+        val targetPercent = AlarmManagerHelper.getTargetPercent(this)
+        if (alarmEnabled && percent >= targetPercent && !alarmFiredForThisPlug) {
+            alarmFiredForThisPlug = true
+            startAlarm(percent)
+        }
+    }
 
     // ──────────────────────────────────────────────────
     // Alarm playback and control
@@ -333,10 +482,11 @@ class BatteryMonitorService : Service() {
     // ──────────────────────────────────────────────────
 
     /** Charger plugged in: close discharging sessions and open a new charging session. */
-    private fun onChargingStarted(percent: Int) {
-        openUsageId?.let { closeSession(it, SESSION_USAGE, percent) }
+    private suspend fun onChargingStarted(percent: Int) {
+        val now = System.currentTimeMillis()
+        closeAllOpenOfType(SESSION_USAGE, percent, now)
         openUsageId = null
-        openDischargingId?.let { closeSession(it, SESSION_DISCHARGING, percent) }
+        closeAllOpenOfType(SESSION_DISCHARGING, percent, now)
         openDischargingId = null
 
         val targetPercent = AlarmManagerHelper.getTargetPercent(this)
@@ -344,100 +494,79 @@ class BatteryMonitorService : Service() {
             alarmFiredForThisPlug = false
         }
 
-        val now = System.currentTimeMillis()
-        val reached100 = if (percent >= 100) now else null
-
-        scope.launch {
-            openChargingId = repository.startSession(
-                BatterySession(
-                    sessionType = SESSION_CHARGING,
-                    startPercent = percent,
-                    endPercent = percent,
-                    startTimeMs = now,
-                    durationMs = 0L,
-                    percentChange = 0,
-                    reached100TimeMs = reached100
-                )
-            )
+        // Only open a new charging session if none is currently open
+        val existingOpen = repository.getOpenSessionsByType(SESSION_CHARGING)
+        if (existingOpen.isEmpty()) {
+            openChargingId = startNewChargingSession(percent, now)
+        } else {
+            val primary = existingOpen.first()
+            openChargingId = primary.id
+            updateChargingSessionFields(primary, percent, now)
+            repository.updateSession(primary)
         }
     }
 
     /** Charger unplugged: close charging session, silence alarm, and open a discharging session. */
-    private fun onChargingStopped(percent: Int) {
+    private suspend fun onChargingStopped(percent: Int) {
         stopAlarm()
         alarmFiredForThisPlug = false
 
-        openUsageId?.let { closeSession(it, SESSION_USAGE_CHARGING, percent) }
+        val now = System.currentTimeMillis()
+        closeAllOpenOfType(SESSION_USAGE_CHARGING, percent, now)
         openUsageId = null
-        openChargingId?.let { closeSession(it, SESSION_CHARGING, percent) }
+        closeAllOpenOfType(SESSION_CHARGING, percent, now)
         openChargingId = null
 
-        val now = System.currentTimeMillis()
-        scope.launch {
-            openDischargingId = repository.startSession(
-                BatterySession(
-                    sessionType = SESSION_DISCHARGING,
-                    startPercent = percent,
-                    endPercent = percent,
-                    startTimeMs = now,
-                    durationMs = 0L,
-                    percentChange = 0
-                )
-            )
+        val existingOpen = repository.getOpenSessionsByType(SESSION_DISCHARGING)
+        if (existingOpen.isEmpty()) {
+            openDischargingId = startNewDischargingSession(percent, now)
+        } else {
+            val primary = existingOpen.first()
+            openDischargingId = primary.id
+            updateGenericSessionFields(primary, percent, now)
+            repository.updateSession(primary)
         }
     }
 
-    /** Update ongoing sessions live in the database as battery level changes. */
-    private fun updateOpenSessionsProgress(percent: Int) {
+    /** Update ongoing sessions live in the database as battery level changes or periodic sync runs. */
+    private suspend fun updateOpenSessionsProgress(percent: Int) {
         val now = System.currentTimeMillis()
-        scope.launch {
-            // Update open charging session
-            openChargingId?.let { id ->
-                val session = repository.getOpenSession(SESSION_CHARGING)
-                if (session != null && session.id == id) {
-                    session.endPercent = percent
-                    session.durationMs = now - session.startTimeMs
-                    session.percentChange = kotlin.math.abs(percent - session.startPercent)
-                    if (percent >= 100 && session.reached100TimeMs != null) {
-                        session.overchargeDurationMs = kotlin.math.max(0L, now - session.reached100TimeMs!!)
-                    }
-                    repository.updateSession(session)
-                }
-            }
 
-            // Update open discharging session
-            openDischargingId?.let { id ->
-                val session = repository.getOpenSession(SESSION_DISCHARGING)
-                if (session != null && session.id == id) {
-                    session.endPercent = percent
-                    session.durationMs = now - session.startTimeMs
-                    session.percentChange = kotlin.math.abs(percent - session.startPercent)
-                    repository.updateSession(session)
-                }
+        // Update open charging session
+        openChargingId?.let { id ->
+            val session = repository.getOpenSession(SESSION_CHARGING)
+            if (session != null && session.id == id) {
+                updateChargingSessionFields(session, percent, now)
+                repository.updateSession(session)
             }
+        }
 
-            // Update open usage session
-            openUsageId?.let { id ->
-                val type = if (isCharging) SESSION_USAGE_CHARGING else SESSION_USAGE
-                val session = repository.getOpenSession(type)
-                if (session != null && session.id == id) {
-                    session.endPercent = percent
-                    session.durationMs = now - session.startTimeMs
-                    session.percentChange = kotlin.math.abs(percent - session.startPercent)
-                    repository.updateSession(session)
-                }
+        // Update open discharging session
+        openDischargingId?.let { id ->
+            val session = repository.getOpenSession(SESSION_DISCHARGING)
+            if (session != null && session.id == id) {
+                updateGenericSessionFields(session, percent, now)
+                repository.updateSession(session)
+            }
+        }
+
+        // Update open usage session
+        openUsageId?.let { id ->
+            val type = if (isCharging) SESSION_USAGE_CHARGING else SESSION_USAGE
+            val session = repository.getOpenSession(type)
+            if (session != null && session.id == id) {
+                updateGenericSessionFields(session, percent, now)
+                repository.updateSession(session)
             }
         }
     }
 
     /** Mark when the phone hits 100% while on charge. */
-    private fun checkReached100() {
-        scope.launch {
-            val open = repository.getOpenSession(SESSION_CHARGING) ?: return@launch
-            if (open.reached100TimeMs == null) {
-                open.reached100TimeMs = System.currentTimeMillis()
-                repository.updateSession(open)
-            }
+    private suspend fun checkReached100() {
+        val open = repository.getOpenSession(SESSION_CHARGING) ?: return
+        if (open.reached100TimeMs == null) {
+            open.reached100TimeMs = System.currentTimeMillis()
+            repository.updateSession(open)
         }
     }
 
@@ -445,89 +574,113 @@ class BatteryMonitorService : Service() {
     // Usage segment management (screen on/off)
     // ──────────────────────────────────────────────────
 
-    /**
-     * Screen turned ON: start tracking active usage session.
-     */
-    private fun onScreenOn() {
+    /** Screen turned ON: start tracking active usage session. */
+    private suspend fun onScreenOn() {
+        if (openUsageId != null) return
         val usageType = if (isCharging) SESSION_USAGE_CHARGING else SESSION_USAGE
         val now = System.currentTimeMillis()
-
-        scope.launch {
-            openUsageId = repository.startSession(
-                BatterySession(
-                    sessionType = usageType,
-                    startPercent = currentPercent,
-                    endPercent = currentPercent,
-                    startTimeMs = now,
-                    durationMs = 0L,
-                    percentChange = 0
-                )
-            )
+        val existingOpen = repository.getOpenSessionsByType(usageType)
+        openUsageId = if (existingOpen.isNotEmpty()) {
+            existingOpen.first().id
+        } else {
+            startNewUsageSession(usageType, currentPercent, now)
         }
     }
 
-    /**
-     * Screen turned OFF: close the active usage session.
-     */
-    private fun onScreenOff() {
-        val id = openUsageId ?: return
+    /** Screen turned OFF: close the active usage session. */
+    private suspend fun onScreenOff() {
+        val now = System.currentTimeMillis()
         val usageType = if (isCharging) SESSION_USAGE_CHARGING else SESSION_USAGE
-        closeSession(id, usageType, currentPercent)
+        closeAllOpenOfType(usageType, currentPercent, now)
         openUsageId = null
     }
 
     // ──────────────────────────────────────────────────
-    // Generic session closer
+    // Session helpers
     // ──────────────────────────────────────────────────
 
-    /** Fetches the open session by type, fills end values, and persists. */
-    private fun closeSession(sessionId: Long, type: String, endPercent: Int) {
-        scope.launch {
-            val open = repository.getOpenSession(type) ?: return@launch
-            if (open.id != sessionId) return@launch
+    private suspend fun startNewChargingSession(percent: Int, now: Long): Long {
+        val reached100 = if (percent >= 100) now else null
+        return repository.startSession(
+            BatterySession(
+                sessionType = SESSION_CHARGING,
+                startPercent = percent,
+                endPercent = percent,
+                startTimeMs = now,
+                durationMs = 0L,
+                percentChange = 0,
+                reached100TimeMs = reached100
+            )
+        )
+    }
 
-            val now = System.currentTimeMillis()
-            open.endPercent = endPercent
-            open.endTimeMs = now
-            open.durationMs = now - open.startTimeMs
-            open.percentChange = kotlin.math.abs(endPercent - open.startPercent)
+    private suspend fun startNewDischargingSession(percent: Int, now: Long): Long {
+        return repository.startSession(
+            BatterySession(
+                sessionType = SESSION_DISCHARGING,
+                startPercent = percent,
+                endPercent = percent,
+                startTimeMs = now,
+                durationMs = 0L,
+                percentChange = 0
+            )
+        )
+    }
 
-            if (type == SESSION_CHARGING) {
-                if (endPercent >= 100 && open.reached100TimeMs == null) {
-                    open.reached100TimeMs = now
-                }
-                open.reached100TimeMs?.let { hit100 ->
-                    open.overchargeDurationMs = kotlin.math.max(0L, now - hit100)
-                }
+    private suspend fun startNewUsageSession(usageType: String, percent: Int, now: Long): Long {
+        return repository.startSession(
+            BatterySession(
+                sessionType = usageType,
+                startPercent = percent,
+                endPercent = percent,
+                startTimeMs = now,
+                durationMs = 0L,
+                percentChange = 0
+            )
+        )
+    }
+
+    private fun updateChargingSessionFields(session: BatterySession, percent: Int, now: Long) {
+        session.endPercent = percent
+        session.durationMs = kotlin.math.max(0L, now - session.startTimeMs)
+        session.percentChange = kotlin.math.abs(percent - session.startPercent)
+        if (percent >= 100) {
+            if (session.reached100TimeMs == null) {
+                session.reached100TimeMs = now
             }
-
-            repository.closeSession(open)
+            session.overchargeDurationMs = kotlin.math.max(0L, now - session.reached100TimeMs!!)
         }
     }
 
-    /** Re-link open sessions surviving a service restart and reconcile any interrupted sessions. */
-    private suspend fun recoverOpenSessions() {
-        val openCharging = repository.getOpenSession(SESSION_CHARGING)
-        val openDischarging = repository.getOpenSession(SESSION_DISCHARGING)
-        val openUsage = repository.getOpenSession(SESSION_USAGE)
-        val openUsageCharging = repository.getOpenSession(SESSION_USAGE_CHARGING)
+    private fun updateGenericSessionFields(session: BatterySession, percent: Int, now: Long) {
+        session.endPercent = percent
+        session.durationMs = kotlin.math.max(0L, now - session.startTimeMs)
+        session.percentChange = kotlin.math.abs(percent - session.startPercent)
+    }
 
-        if (isCharging) {
-            openChargingId = openCharging?.id
-            // If device crashed/restarted and was discharging before, close the unclosed discharging session
-            openDischarging?.let {
-                closeSession(it.id, SESSION_DISCHARGING, currentPercent)
+    private suspend fun closeAllOpenOfType(type: String, endPercent: Int, now: Long) {
+        val openList = repository.getOpenSessionsByType(type)
+        for (session in openList) {
+            finalizeSession(session, type, endPercent, now)
+        }
+    }
+
+    private suspend fun finalizeSession(session: BatterySession, type: String, endPercent: Int, now: Long) {
+        session.endPercent = endPercent
+        session.endTimeMs = now
+        session.durationMs = kotlin.math.max(0L, now - session.startTimeMs)
+        session.percentChange = kotlin.math.abs(endPercent - session.startPercent)
+
+        if (type == SESSION_CHARGING) {
+            if (endPercent >= 100 && session.reached100TimeMs == null) {
+                session.reached100TimeMs = now
             }
-        } else {
-            openDischargingId = openDischarging?.id
-            // If device crashed/restarted and was charging before, close the unclosed charging session
-            openCharging?.let {
-                closeSession(it.id, SESSION_CHARGING, currentPercent)
+            session.reached100TimeMs?.let { hit100 ->
+                session.overchargeDurationMs = kotlin.math.max(0L, now - hit100)
             }
         }
 
-        openUsageId = if (isCharging) openUsageCharging?.id else openUsage?.id
-        repository.pruneOld()
+        repository.closeSession(session)
     }
 
     // ──────────────────────────────────────────────────

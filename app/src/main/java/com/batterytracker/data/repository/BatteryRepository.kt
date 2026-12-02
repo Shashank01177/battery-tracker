@@ -28,6 +28,9 @@ class BatteryRepository(private val dao: BatterySessionDao) {
     /** Retrieve the currently open session of a type (used on service restart). */
     suspend fun getOpenSession(type: String): BatterySession? = dao.getOpenSession(type)
 
+    /** Retrieve all currently open sessions of a type (newest first). */
+    suspend fun getOpenSessionsByType(type: String): List<BatterySession> = dao.getOpenSessionsByType(type)
+
     /** Purge sessions older than 30 days to keep storage tidy. */
     suspend fun pruneOld() {
         val thirtyDaysAgo = System.currentTimeMillis() - (30L * 24 * 60 * 60 * 1000)
