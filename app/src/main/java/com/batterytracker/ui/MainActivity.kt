@@ -122,11 +122,6 @@ class MainActivity : AppCompatActivity() {
             binding.tvTotalChargedSummary.text = "${formatDuration(totalChargedMs)} ($chargeLabel)"
         }
 
-        // Automatically integrate user's previous history records if DB is fresh
-        lifecycleScope.launch {
-            DataImporter.autoSeedFromAssets(this@MainActivity, repository)
-        }
-
         // Register alarm state receiver
         val filter = IntentFilter().apply {
             addAction(AlarmManagerHelper.ACTION_ALARM_TRIGGERED)
